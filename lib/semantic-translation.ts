@@ -977,6 +977,20 @@ const SOURCE_FRACTION_START_RE =
 const SOURCE_NUMERIC_START_RE =
   /^(?:(?:minus|negative)\s+|[+-])?(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?!\.\d)(?![a-zA-Z]*[_\d])(?![xX][0-9a-fA-F]+\b)(?:\s+(hundred|thousand|million|billion|trillion)\b)?/i;
 
+const SCIENTIFIC_TEN_POWER_START_RE = new RegExp(
+  `^${SCIENTIFIC_TEN_POWER_RE.source}`,
+);
+
+const SPOKEN_CN_SCIENTIFIC_TEN_POWER_START_RE = new RegExp(
+  `^${SPOKEN_CN_SCIENTIFIC_TEN_POWER_RE.source}`,
+);
+
+const BARE_TEN_POWER_START_RE = new RegExp(`^${BARE_TEN_POWER_RE.source}`);
+
+const SPOKEN_CN_BARE_TEN_POWER_START_RE = new RegExp(
+  `^${SPOKEN_CN_BARE_TEN_POWER_RE.source}`,
+);
+
 const ARABIC_FRACTION_START_RE =
   /^((?:(?:负|負|零下)\s*)?(?:[+-])?(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?|\.\d+))[/／]((?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?)(?!\.\d)(?![/／]\d)(?![a-zA-Z]*[_\d])/;
 
@@ -2014,6 +2028,78 @@ function shouldPropagateRangeScale(
 }
 
 function matchRangeUpperUnit(afterConn: string): RangeUpperMatch | null {
+  const sciMatch = SCIENTIFIC_TEN_POWER_START_RE.exec(afterConn);
+  if (sciMatch) {
+    const val = parseScientificTenPower(sciMatch[1], sciMatch[2], sciMatch[3]);
+    if (val !== null) {
+      const afterNext = afterConn.slice(sciMatch[0].length);
+      const direct = matchZhUnitAtStart(afterNext);
+      if (direct) {
+        return {
+          unit: direct.spec,
+          cnMetricPrefixBase: getCnMetricPrefixBase(direct.spec, afterNext),
+        };
+      }
+    }
+    return null;
+  }
+  const spokenSciMatch = SPOKEN_CN_SCIENTIFIC_TEN_POWER_START_RE.exec(afterConn);
+  if (spokenSciMatch) {
+    const val = parseSpokenCnScientificTenPower(
+      spokenSciMatch[1],
+      spokenSciMatch[2],
+      spokenSciMatch[3],
+    );
+    if (val !== null) {
+      const afterNext = afterConn.slice(spokenSciMatch[0].length);
+      const direct = matchZhUnitAtStart(afterNext);
+      if (direct) {
+        return {
+          unit: direct.spec,
+          cnMetricPrefixBase: getCnMetricPrefixBase(direct.spec, afterNext),
+        };
+      }
+    }
+    return null;
+  }
+  const barePowMatch = BARE_TEN_POWER_START_RE.exec(afterConn);
+  if (barePowMatch) {
+    const val = parseScientificTenPower(
+      `${barePowMatch[1] ?? ""}1`,
+      barePowMatch[2],
+      barePowMatch[3],
+    );
+    if (val !== null) {
+      const afterNext = afterConn.slice(barePowMatch[0].length);
+      const direct = matchZhUnitAtStart(afterNext);
+      if (direct) {
+        return {
+          unit: direct.spec,
+          cnMetricPrefixBase: getCnMetricPrefixBase(direct.spec, afterNext),
+        };
+      }
+    }
+    return null;
+  }
+  const spokenBarePowMatch = SPOKEN_CN_BARE_TEN_POWER_START_RE.exec(afterConn);
+  if (spokenBarePowMatch) {
+    const val = parseSpokenCnBareTenPower(
+      spokenBarePowMatch[1],
+      spokenBarePowMatch[2],
+      spokenBarePowMatch[3],
+    );
+    if (val !== null) {
+      const afterNext = afterConn.slice(spokenBarePowMatch[0].length);
+      const direct = matchZhUnitAtStart(afterNext);
+      if (direct) {
+        return {
+          unit: direct.spec,
+          cnMetricPrefixBase: getCnMetricPrefixBase(direct.spec, afterNext),
+        };
+      }
+    }
+    return null;
+  }
   const fracMatch = ARABIC_FRACTION_START_RE.exec(afterConn);
   if (fracMatch) {
     const denom = parseSignedArabic(fracMatch[2]);
@@ -2122,88 +2208,75 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
   }
 
   // 1. Scientific notation with × 10^n, × 10ⁿ, or spoken Chinese 乘以10的n次方 / 10的n次方 followed by a unit
-  remaining = remaining.replace(
-    SCIENTIFIC_TEN_POWER_RE,
-    (full, mantissaRaw: string, expAscii?: string, expSup?: string, offset?: number) => {
-      const val = parseScientificTenPower(mantissaRaw, expAscii, expSup);
-      if (val !== null) {
-        const tail = remaining.slice((offset ?? 0) + full.length);
-        const unitMatch = matchZhUnitAtStart(tail);
-        if (unitMatch) {
-          pairs.push({ value: val, unit: unitMatch.spec });
-        }
+  const preStep1Remaining = remaining;
+  const step1ConsumedSpans: Array<[number, number]> = [];
+  const pushScientificPairWithRange = (
+    val: NumericValue | null,
+    end: number,
+  ): void => {
+    if (val === null) return;
+    const tail = preStep1Remaining.slice(end);
+    const unitMatch = matchZhUnitAtStart(tail);
+    if (unitMatch) {
+      pairs.push({ value: val, unit: unitMatch.spec });
+      return;
+    }
+    const rangeMatch = RANGE_CONNECTOR_START_RE.exec(tail);
+    if (rangeMatch) {
+      const upper = matchRangeUpperUnit(tail.slice(rangeMatch[0].length));
+      if (upper?.unit) {
+        pairs.push({ value: val, unit: upper.unit });
       }
-      return " ".repeat(full.length);
-    },
-  );
-  remaining = remaining.replace(
+    }
+  };
+
+  for (const match of preStep1Remaining.matchAll(SCIENTIFIC_TEN_POWER_RE)) {
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    if (overlapsConsumedSpan(start, end, step1ConsumedSpans)) continue;
+    const val = parseScientificTenPower(match[1], match[2], match[3]);
+    pushScientificPairWithRange(val, end);
+    step1ConsumedSpans.push([start, end]);
+  }
+  for (const match of preStep1Remaining.matchAll(
     SPOKEN_CN_SCIENTIFIC_TEN_POWER_RE,
-    (
-      full,
-      mantissaRaw: string,
-      expSignRaw?: string,
-      expRaw?: string,
-      offset?: number,
-    ) => {
-      const val = parseSpokenCnScientificTenPower(
-        mantissaRaw,
-        expSignRaw,
-        expRaw,
-      );
-      if (val !== null) {
-        const tail = remaining.slice((offset ?? 0) + full.length);
-        const unitMatch = matchZhUnitAtStart(tail);
-        if (unitMatch) {
-          pairs.push({ value: val, unit: unitMatch.spec });
-        }
+  )) {
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    if (overlapsConsumedSpan(start, end, step1ConsumedSpans)) continue;
+    const val = parseSpokenCnScientificTenPower(match[1], match[2], match[3]);
+    pushScientificPairWithRange(val, end);
+    step1ConsumedSpans.push([start, end]);
+  }
+  for (const match of preStep1Remaining.matchAll(BARE_TEN_POWER_RE)) {
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    if (overlapsConsumedSpan(start, end, step1ConsumedSpans)) continue;
+    const val = parseScientificTenPower(
+      `${match[1] ?? ""}1`,
+      match[2],
+      match[3],
+    );
+    pushScientificPairWithRange(val, end);
+    step1ConsumedSpans.push([start, end]);
+  }
+  for (const match of preStep1Remaining.matchAll(SPOKEN_CN_BARE_TEN_POWER_RE)) {
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    if (overlapsConsumedSpan(start, end, step1ConsumedSpans)) continue;
+    const val = parseSpokenCnBareTenPower(match[1], match[2], match[3]);
+    pushScientificPairWithRange(val, end);
+    step1ConsumedSpans.push([start, end]);
+  }
+  if (step1ConsumedSpans.length > 0) {
+    const chars = remaining.split("");
+    for (const [start, end] of step1ConsumedSpans) {
+      for (let i = start; i < end && i < chars.length; i++) {
+        chars[i] = " ";
       }
-      return " ".repeat(full.length);
-    },
-  );
-  remaining = remaining.replace(
-    BARE_TEN_POWER_RE,
-    (
-      full,
-      signRaw?: string,
-      expAscii?: string,
-      expSup?: string,
-      offset?: number,
-    ) => {
-      const val = parseScientificTenPower(
-        `${signRaw ?? ""}1`,
-        expAscii,
-        expSup,
-      );
-      if (val !== null) {
-        const tail = remaining.slice((offset ?? 0) + full.length);
-        const unitMatch = matchZhUnitAtStart(tail);
-        if (unitMatch) {
-          pairs.push({ value: val, unit: unitMatch.spec });
-        }
-      }
-      return " ".repeat(full.length);
-    },
-  );
-  remaining = remaining.replace(
-    SPOKEN_CN_BARE_TEN_POWER_RE,
-    (
-      full,
-      signRaw?: string,
-      expSignRaw?: string,
-      expRaw?: string,
-      offset?: number,
-    ) => {
-      const val = parseSpokenCnBareTenPower(signRaw, expSignRaw, expRaw);
-      if (val !== null) {
-        const tail = remaining.slice((offset ?? 0) + full.length);
-        const unitMatch = matchZhUnitAtStart(tail);
-        if (unitMatch) {
-          pairs.push({ value: val, unit: unitMatch.spec });
-        }
-      }
-      return " ".repeat(full.length);
-    },
-  );
+    }
+    remaining = chars.join("");
+  }
 
   // 2. Chinese prefix percentages (e.g. 百分之零点五 -> 0.5%, 百分之百 -> 100%, 百分之95 -> 95%, 百分之十到二十 -> 10%, 20%)
   remaining = remaining.replace(
@@ -2305,9 +2378,12 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
       pairs.push({ value: quotient, unit: directUnit.spec });
       fractionConsumedSpans.push([index, afterFrac + directUnit.matchedLength]);
     } else {
-      const rangeMatch = RANGE_CONNECTOR_START_RE.exec(tail);
+      const preStep1Tail = preStep1Remaining.slice(afterFrac);
+      const rangeMatch = RANGE_CONNECTOR_START_RE.exec(preStep1Tail);
       if (rangeMatch) {
-        const upper = matchRangeUpperUnit(tail.slice(rangeMatch[0].length));
+        const upper = matchRangeUpperUnit(
+          preStep1Tail.slice(rangeMatch[0].length),
+        );
         if (upper?.unit) {
           pairs.push({ value: quotient, unit: upper.unit });
         }
@@ -2327,7 +2403,6 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
 
   // 6. Arabic numbers (+ optional Chinese/English scale word) followed by a unit
   // Track consumed spans so metric unit prefixes like 千 in 2千米 are not re-parsed as Chinese numerals.
-  const preStep6Remaining = remaining;
   const consumedSpans: Array<[number, number]> = [];
   for (const match of remaining.matchAll(ARABIC_NUMBER_RE)) {
     const full = match[0];
@@ -2362,10 +2437,13 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
       }
       if (mult && !scaledUnit) {
         const scaled = scaleNumericValue(val, mult);
-        const rangeAfterScale = RANGE_CONNECTOR_START_RE.exec(afterScale);
+        const preStep1AfterScale = preStep1Remaining.slice(
+          afterNum + cnScaleMatch[0].length,
+        );
+        const rangeAfterScale = RANGE_CONNECTOR_START_RE.exec(preStep1AfterScale);
         if (scaled !== null && rangeAfterScale) {
           const upper = matchRangeUpperUnit(
-            afterScale.slice(rangeAfterScale[0].length),
+            preStep1AfterScale.slice(rangeAfterScale[0].length),
           );
           if (upper?.unit) {
             const inheritedUnit =
@@ -2398,9 +2476,10 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
       }
     }
 
-    const rangeMatch = RANGE_CONNECTOR_START_RE.exec(tail);
+    const preStep1Tail = preStep1Remaining.slice(afterNum);
+    const rangeMatch = RANGE_CONNECTOR_START_RE.exec(preStep1Tail);
     if (rangeMatch) {
-      const afterConn = tail.slice(rangeMatch[0].length);
+      const afterConn = preStep1Tail.slice(rangeMatch[0].length);
       const upper = matchRangeUpperUnit(afterConn);
       if (upper?.unit) {
         const propagatedVal =
@@ -2467,12 +2546,12 @@ function extractTranslationUnitPairs(text: string): TranslationUnitPair[] {
       continue;
     }
 
-    const preStep6TailAfter = preStep6Remaining.slice(index + rawToken.length);
-    const rangeMatch = RANGE_CONNECTOR_START_RE.exec(preStep6TailAfter);
+    const preStep1TailAfter = preStep1Remaining.slice(index + rawToken.length);
+    const rangeMatch = RANGE_CONNECTOR_START_RE.exec(preStep1TailAfter);
     if (rangeMatch) {
       const parsed = parseChineseNumeral(token);
       if (parsed !== null) {
-        const afterConn = preStep6TailAfter.slice(rangeMatch[0].length);
+        const afterConn = preStep1TailAfter.slice(rangeMatch[0].length);
         const upper = matchRangeUpperUnit(afterConn);
         if (upper?.unit) {
           const lowerVal = sign * parsed;
