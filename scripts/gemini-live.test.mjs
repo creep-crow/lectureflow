@@ -3219,8 +3219,10 @@ test("mergeIncremental aligns boundary spacing for leading/trailing decimals, co
   assert.equal(mergeIncremental("Wait", "..."), "Wait...");
   assert.equal(mergeIncremental("We say hello", "."), "We say hello.");
 
-  // Trailing decimals join cleanly while preserving spaces after list markers and reference nouns
+  // Trailing decimals join cleanly while preserving spaces after list markers, reference nouns, and sentence-final numbers
   assert.equal(mergeIncremental("0.", "25"), "0.25");
+  assert.equal(mergeIncremental("1.", "5"), "1.5");
+  assert.equal(mergeIncremental("$0.", "50"), "$0.50");
   assert.equal(
     mergeIncremental("The value is -0.", "5 units."),
     "The value is -0.5 units.",
@@ -3228,6 +3230,34 @@ test("mergeIncremental aligns boundary spacing for leading/trailing decimals, co
   assert.equal(mergeIncremental("Use .", "25 mg."), "Use .25 mg.");
   assert.equal(mergeIncremental(".", "25"), ".25");
   assert.equal(mergeIncremental("1.", "25 students"), "1. 25 students");
+  assert.equal(
+    mergeIncremental("0.25.", "2 mg is too high."),
+    "0.25. 2 mg is too high.",
+  );
+  assert.equal(
+    mergeIncremental("The dose is 0.25.", "2 mg is too high."),
+    "The dose is 0.25. 2 mg is too high.",
+  );
+  assert.equal(
+    mergeIncremental("2024.", "500 students enrolled in the course."),
+    "2024. 500 students enrolled in the course.",
+  );
+  assert.equal(
+    mergeIncremental("The study ended in 2024.", "500 students enrolled in the course."),
+    "The study ended in 2024. 500 students enrolled in the course.",
+  );
+  assert.equal(
+    mergeIncremental("5.", "20 patients were tested."),
+    "5. 20 patients were tested.",
+  );
+  assert.equal(
+    mergeIncremental("The sample size was 5.", "20 patients were tested."),
+    "The sample size was 5. 20 patients were tested.",
+  );
+  assert.equal(
+    mergeIncremental("The count is 0.", "20 patients were tested."),
+    "The count is 0. 20 patients were tested.",
+  );
   assert.equal(
     mergeIncremental("See section 2.", "30 minutes later"),
     "See section 2. 30 minutes later",
