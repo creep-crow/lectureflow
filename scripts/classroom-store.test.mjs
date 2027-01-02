@@ -8242,3 +8242,457 @@ test("withSchemaFallbacks caches all four missing features on pre-0011 DB and re
     sqlite.close();
   }
 });
+
+test("consolidated D1 batches enforce 1 roundtrip for hot paths and <=2 roundtrips for refineTranslations", async () => {
+  let totalQueries = 0;
+  let batchCount = 0;
+  let batchedStmts = 0;
+  let executedSql = [];
+  const resetCounters = () => {
+    totalQueries = 0;
+    batchCount = 0;
+    batchedStmts = 0;
+    executedSql = [];
+  };
+  const roundtrips = () => totalQueries - batchedStmts + batchCount;
+
+  const sqlite = await createMigratedDb(
+    (sql) => {
+      totalQueries += 1;
+      executedSql.push(sql);
+    },
+    (stmts) => {
+      batchCount += 1;
+      batchedStmts += stmts.length;
+    },
+  );
+  const owner = "owner-roundtrips";
+
+  try {
+    const created = await store.createClassroom(owner, "Batch Consolidation Class");
+
+    // 1. saveSegments (ungrouped) -> exactly 1 D1 roundtrip
+    const s1 = crypto.randomUUID();
+    const s2 = crypto.randomUUID();
+    const s3 = crypto.randomUUID();
+    resetCounters();
+    const segRes = await store.saveSegments(owner, created.id, [
+      { id: s1, offset_ms: 0, english: "First segment.", chinese: "第一段。", speaker: "S1" },
+      { id: s2, offset_ms: 1000, english: "Second segment.", chinese: "第二段。", speaker: "S1" },
+      { id: s3, offset_ms: 2000, english: "Third segment.", chinese: "第三段。", speaker: "S1" },
+    ]);
+    assert.equal(roundtrips(), 1, "saveSegments (ungrouped) must execute in 1 D1 roundtrip");
+    assert.equal(batchCount, 1);
+    assert.equal(segRes.saved, 3);
+    assert.equal(segRes.segments_revision, 1);
+
+    // 1b. saveSegments (empty) -> 1 narrow roundtrip without reading notes or joining folders
+    resetCounters();
+    const emptySegRes = await store.saveSegments(owner, created.id, []);
+    assert.equal(roundtrips(), 1, "saveSegments (empty) must execute in 1 D1 roundtrip");
+    assert.equal(emptySegRes.saved, 0);
+    assert.equal(emptySegRes.segments_revision, 1);
+    assert.doesNotMatch(executedSql.join("\n"), /\bnotes\b/i);
+    assert.doesNotMatch(executedSql.join("\n"), /\bfolders\b/i);
+
+    // 2. saveNotes (non-empty) -> exactly 1 D1 roundtrip + updates FTS
+    resetCounters();
+    const afterNotes = await store.saveNotes(
+      owner,
+      created.id,
+      "Detailed lecture notes about consensus algorithms.",
+      created.revision,
+    );
+    assert.equal(roundtrips(), 1, "saveNotes must execute in 1 D1 roundtrip");
+    assert.equal(batchCount, 1);
+    assert.equal(afterNotes.notes, "Detailed lecture notes about consensus algorithms.");
+    assert.equal(afterNotes.revision, created.revision + 1);
+    const ftsNotesRow = sqlite
+      .prepare(
+        "SELECT content FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='notes'",
+      )
+      .get(owner, created.id);
+    assert.equal(
+      ftsNotesRow?.content,
+      "Detailed lecture notes about consensus algorithms.",
+    );
+
+    // 2b. saveNotes (clearing to empty) -> 1 D1 roundtrip + deletes FTS row
+    resetCounters();
+    const clearedNotes = await store.saveNotes(
+      owner,
+      created.id,
+      "",
+      afterNotes.revision,
+    );
+    assert.equal(roundtrips(), 1, "saveNotes (clear) must execute in 1 D1 roundtrip");
+    assert.equal(clearedNotes.notes, "");
+    assert.equal(clearedNotes.revision, afterNotes.revision + 1);
+    const ftsNotesAfterClear = sqlite
+      .prepare(
+        "SELECT content FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='notes'",
+      )
+      .get(owner, created.id);
+    assert.equal(ftsNotesAfterClear, undefined);
+
+    // Restore non-empty notes for readClassroomNotesWithAnalyses test
+    const restoredNotes = await store.saveNotes(
+      owner,
+      created.id,
+      "Restored notes for MCP.",
+      clearedNotes.revision,
+    );
+
+    // 3. saveSpeakerLabels -> exactly 1 D1 roundtrip
+    resetCounters();
+    const afterSpeakers = await store.saveSpeakerLabels(
+      owner,
+      created.id,
+      { S1: "Prof. Lin" },
+      restoredNotes.speaker_labels_revision ?? 0,
+    );
+    assert.equal(roundtrips(), 1, "saveSpeakerLabels must execute in 1 D1 roundtrip");
+    assert.equal(batchCount, 1);
+    assert.deepEqual(afterSpeakers.speaker_labels, { S1: "Prof. Lin" });
+    assert.equal(afterSpeakers.speaker_labels_revision, 1);
+
+    // 4. saveAnalysis -> exactly 1 D1 roundtrip + updates FTS
+    const reqId = crypto.randomUUID();
+    resetCounters();
+    const savedAnalysis = await store.saveAnalysis(
+      owner,
+      created.id,
+      reqId,
+      "Lecture Summary",
+      "Consensus algorithms ensure safety and liveness.",
+    );
+    assert.equal(roundtrips(), 1, "saveAnalysis must execute in 1 D1 roundtrip");
+    assert.equal(batchCount, 1);
+    assert.equal(savedAnalysis.id, reqId);
+    assert.equal(savedAnalysis.title, "Lecture Summary");
+    const ftsSummaryRow = sqlite
+      .prepare(
+        "SELECT content FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='summary' AND source_id=?",
+      )
+      .get(owner, created.id, reqId);
+    assert.match(ftsSummaryRow?.content ?? "", /Lecture Summary/);
+    assert.match(ftsSummaryRow?.content ?? "", /Consensus algorithms/);
+
+    // 5. readAnalyses -> exactly 1 D1 roundtrip (no notes read)
+    resetCounters();
+    const analyses = await store.readAnalyses(owner, created.id);
+    assert.equal(roundtrips(), 1, "readAnalyses must execute in 1 D1 roundtrip");
+    assert.equal(batchCount, 1);
+    assert.equal(analyses.length, 1);
+    assert.equal(analyses[0].id, reqId);
+    assert.doesNotMatch(executedSql.join("\n"), /\bnotes\b/i);
+
+    // 6. readClassroomNotesWithAnalyses -> exactly 1 D1 roundtrip
+    resetCounters();
+    const mcpNotes = await store.readClassroomNotesWithAnalyses(owner, created.id);
+    assert.equal(
+      roundtrips(),
+      1,
+      "readClassroomNotesWithAnalyses must execute in 1 D1 roundtrip",
+    );
+    assert.equal(batchCount, 1);
+    assert.equal(mcpNotes.classroom_id, created.id);
+    assert.equal(mcpNotes.title, "Batch Consolidation Class");
+    assert.equal(mcpNotes.notes, "Restored notes for MCP.");
+    assert.equal(mcpNotes.analyses.length, 1);
+    assert.equal(mcpNotes.analyses[0].id, reqId);
+
+    // 7. refineTranslations -> at most 2 D1 roundtrips (2 on mutation, 1 on idempotent retry)
+    const expectedRefine = [
+      { id: s1, english: "First segment.", chinese: "第一段。", translation_group: [], speaker: "S1" },
+      { id: s2, english: "Second segment.", chinese: "第二段。", translation_group: [], speaker: "S1" },
+    ];
+    const groupsRefine = [
+      { ids: [s1, s2], translation: "第一与第二段合并精修译文。" },
+    ];
+    resetCounters();
+    const refineRes = await store.refineTranslations(
+      owner,
+      created.id,
+      expectedRefine,
+      groupsRefine,
+    );
+    assert.ok(
+      roundtrips() <= 2,
+      `refineTranslations must execute in <=2 D1 roundtrips, got ${roundtrips()}`,
+    );
+    assert.equal(roundtrips(), 2);
+    assert.equal(refineRes.saved, 2);
+
+    // Idempotent retry of refineTranslations -> 1 D1 roundtrip
+    resetCounters();
+    const retryRefineRes = await store.refineTranslations(
+      owner,
+      created.id,
+      expectedRefine,
+      groupsRefine,
+    );
+    assert.equal(roundtrips(), 1, "idempotent refineTranslations must execute in 1 D1 roundtrip");
+    assert.equal(retryRefineRes.segments_revision, refineRes.segments_revision);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("consolidated D1 batches preserve 404, 409, and 400 equivalence across missing, soft-deleted, stale, and invalid inputs", async () => {
+  let totalQueries = 0;
+  let batchCount = 0;
+  let batchedStmts = 0;
+  const resetCounters = () => {
+    totalQueries = 0;
+    batchCount = 0;
+    batchedStmts = 0;
+  };
+  const roundtrips = () => totalQueries - batchedStmts + batchCount;
+
+  const sqlite = await createMigratedDb(
+    () => {
+      totalQueries += 1;
+    },
+    (stmts) => {
+      batchCount += 1;
+      batchedStmts += stmts.length;
+    },
+  );
+  const owner = "owner-equiv";
+  const otherOwner = "owner-other";
+
+  try {
+    const active = await store.createClassroom(owner, "Active Class");
+    const trashed = await store.createClassroom(owner, "Trashed Class");
+    await store.deleteClassroom(owner, trashed.id, trashed.revision);
+    const missingId = crypto.randomUUID();
+
+    // 404 on missing AND soft-deleted classrooms across all consolidated operations
+    for (const targetId of [missingId, trashed.id]) {
+      await assert.rejects(
+        () => store.readAnalyses(owner, targetId),
+        (err) => err?.status === 404 && err?.message === "未找到课堂。",
+      );
+      await assert.rejects(
+        () => store.readClassroomNotesWithAnalyses(owner, targetId),
+        (err) => err?.status === 404 && err?.message === "未找到课堂。",
+      );
+      await assert.rejects(
+        () => store.saveNotes(owner, targetId, "nope", 0),
+        (err) => err?.status === 404 && err?.message === "未找到课堂。",
+      );
+      await assert.rejects(
+        () => store.saveSpeakerLabels(owner, targetId, { S1: "Alice" }, 0),
+        (err) => err?.status === 404 && err?.message === "未找到课堂。",
+      );
+      await assert.rejects(
+        () =>
+          store.saveAnalysis(
+            owner,
+            targetId,
+            crypto.randomUUID(),
+            "Title",
+            "Body",
+          ),
+        (err) => err?.status === 404 && err?.message === "未找到课堂。",
+      );
+      await assert.rejects(
+        () => store.saveSegments(owner, targetId, []),
+        (err) => err?.status === 404 && err?.message === "未找到课堂。",
+      );
+      await assert.rejects(
+        () =>
+          store.saveSegments(owner, targetId, [
+            { id: crypto.randomUUID(), offset_ms: 0, english: "Hi", chinese: "你好" },
+          ]),
+        (err) => err?.status === 404 && err?.message === "未找到课堂。",
+      );
+      const g1 = crypto.randomUUID();
+      const g2 = crypto.randomUUID();
+      await assert.rejects(
+        () =>
+          store.saveSegments(owner, targetId, [
+            {
+              id: g1,
+              offset_ms: 0,
+              english: "A",
+              chinese: "甲乙",
+              translation_group: [g1, g2],
+            },
+            { id: g2, offset_ms: 1000, english: "B", chinese: "" },
+          ]),
+        (err) => err?.status === 404 && err?.message === "未找到课堂。",
+      );
+      await assert.rejects(
+        () =>
+          store.refineTranslations(
+            owner,
+            targetId,
+            [{ id: g1, english: "A", chinese: "甲", translation_group: [] }],
+            [{ ids: [g1], translation: "甲改" }],
+          ),
+        (err) => err?.status === 404 && err?.message === "未找到课堂。",
+      );
+    }
+
+    // 409 on stale revision for saveNotes without mutating FTS
+    const n1 = await store.saveNotes(owner, active.id, "Version 1 notes", active.revision);
+    await assert.rejects(
+      () => store.saveNotes(owner, active.id, "Stale overwrite", active.revision),
+      (err) =>
+        err?.status === 409 &&
+        err?.message === "笔记已在其他窗口更新，请复制当前草稿后重新加载课堂。",
+    );
+    const ftsAfterStale = sqlite
+      .prepare(
+        "SELECT content FROM classroom_search_fts WHERE owner=? AND classroom_id=? AND source_type='notes'",
+      )
+      .get(owner, active.id);
+    assert.equal(ftsAfterStale?.content, "Version 1 notes");
+
+    // 409 on stale speaker_labels_revision for saveSpeakerLabels
+    await store.saveSpeakerLabels(owner, active.id, { S1: "Alice" }, n1.speaker_labels_revision ?? 0);
+    await assert.rejects(
+      () => store.saveSpeakerLabels(owner, active.id, { S1: "Bob" }, 0),
+      (err) =>
+        err?.status === 409 &&
+        err?.message === "课堂已在其他窗口更新，请刷新后重试。",
+    );
+
+    // 400 on invalid speaker labels (validated in memory with 0 D1 roundtrips)
+    resetCounters();
+    await assert.rejects(
+      () => store.saveSpeakerLabels(owner, active.id, { "bad key!": "Alice" }, 1),
+      (err) => err?.status === 400 && err?.message === "发言人标识无效。",
+    );
+    assert.equal(roundtrips(), 0, "invalid speaker key must fail before querying D1");
+
+    const tooManyLabels = Object.fromEntries(
+      Array.from({ length: 51 }, (_, i) => [`S${i + 1}`, `Speaker ${i + 1}`]),
+    );
+    resetCounters();
+    await assert.rejects(
+      () => store.saveSpeakerLabels(owner, active.id, tooManyLabels, 1),
+      (err) => err?.status === 400 && err?.message === "发言人标签数量超出上限。",
+    );
+    assert.equal(roundtrips(), 0, "excess speaker labels must fail before querying D1");
+
+    // 409 on saveAnalysis conflicting request_id (same classroom different content + cross-owner) + idempotent replay
+    const sharedReqId = crypto.randomUUID();
+    const a1 = await store.saveAnalysis(owner, active.id, sharedReqId, "T1", "Body 1");
+    const a1Replay = await store.saveAnalysis(owner, active.id, sharedReqId, "T1", "Body 1");
+    assert.deepEqual(a1Replay, a1);
+    await assert.rejects(
+      () => store.saveAnalysis(owner, active.id, sharedReqId, "T1", "Body 2"),
+      (err) =>
+        err?.status === 409 &&
+        err?.message === "该 request_id 已用于其他内容。",
+    );
+    const otherClass = await store.createClassroom(otherOwner, "Other Owner Class");
+    await assert.rejects(
+      () => store.saveAnalysis(otherOwner, otherClass.id, sharedReqId, "T1", "Body 1"),
+      (err) =>
+        err?.status === 409 &&
+        err?.message === "操作标识冲突，请使用新的 request_id。",
+    );
+
+    // 400 on non-adjacent refinement segments in 1 D1 roundtrip
+    const r1 = crypto.randomUUID();
+    const r2 = crypto.randomUUID();
+    const r3 = crypto.randomUUID();
+    await store.saveSegments(owner, active.id, [
+      { id: r1, offset_ms: 0, english: "One", chinese: "一" },
+      { id: r2, offset_ms: 1000, english: "Two", chinese: "二" },
+      { id: r3, offset_ms: 2000, english: "Three", chinese: "三" },
+    ]);
+    resetCounters();
+    await assert.rejects(
+      () =>
+        store.refineTranslations(
+          owner,
+          active.id,
+          [
+            { id: r1, english: "One", chinese: "一", translation_group: [] },
+            { id: r3, english: "Three", chinese: "三", translation_group: [] },
+          ],
+          [{ ids: [r1, r3], translation: "一三" }],
+        ),
+      (err) => err?.status === 400 && err?.message === "只能整理相邻原文片段。",
+    );
+    assert.equal(roundtrips(), 1, "non-adjacent refineTranslations must reject after 1 D1 roundtrip");
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("consolidated D1 batches fall back cleanly when FTS tables or newer columns are absent", async () => {
+  const files = await migrationFiles();
+  const owner = "owner-fallback";
+
+  // 1. Missing FTS tables (pre-0008 DB: 0000..0007) -> saveNotes and saveAnalysis still succeed
+  {
+    const sqlite = new DatabaseSync(":memory:");
+    for (const f of files.filter((x) => x.name < "0008_")) {
+      await execMigration(sqlite, f.fullPath);
+    }
+    activeDb = createD1Adapter(sqlite);
+    try {
+      const c = await store.createClassroom(owner, "Pre-0008 Class");
+      const savedNotes = await store.saveNotes(owner, c.id, "Legacy notes", c.revision);
+      assert.equal(savedNotes.notes, "Legacy notes");
+      assert.equal(savedNotes.revision, c.revision + 1);
+
+      const reqId = crypto.randomUUID();
+      const analysis = await store.saveAnalysis(owner, c.id, reqId, "Legacy Sum", "Content");
+      assert.equal(analysis.id, reqId);
+      assert.equal(analysis.title, "Legacy Sum");
+
+      const notesBundle = await store.readClassroomNotesWithAnalyses(owner, c.id);
+      assert.equal(notesBundle.notes, "Legacy notes");
+      assert.equal(notesBundle.analyses.length, 1);
+
+      // refineTranslations on pre-0011 DB (no speaker column)
+      const seg1 = crypto.randomUUID();
+      const seg2 = crypto.randomUUID();
+      await store.saveSegments(owner, c.id, [
+        { id: seg1, offset_ms: 0, english: "Hello", chinese: "你好" },
+        { id: seg2, offset_ms: 1000, english: "World", chinese: "世界" },
+      ]);
+      const refined = await store.refineTranslations(
+        owner,
+        c.id,
+        [
+          { id: seg1, english: "Hello", chinese: "你好", translation_group: [] },
+          { id: seg2, english: "World", chinese: "世界", translation_group: [] },
+        ],
+        [{ ids: [seg1, seg2], translation: "你好世界" }],
+      );
+      assert.equal(refined.saved, 2);
+    } finally {
+      sqlite.close();
+    }
+  }
+
+  // 2. DB with speaker_labels (0011) but without speaker_labels_revision (0013) or folders (0015)
+  {
+    const sqlite = new DatabaseSync(":memory:");
+    for (const f of files.filter((x) => x.name < "0013_")) {
+      await execMigration(sqlite, f.fullPath);
+    }
+    activeDb = createD1Adapter(sqlite);
+    try {
+      const c = await store.createClassroom(owner, "Pre-0013 Class");
+      const updated = await store.saveSpeakerLabels(owner, c.id, { S1: "Lecturer" }, 0);
+      assert.deepEqual(updated.speaker_labels, { S1: "Lecturer" });
+      assert.equal(updated.speaker_labels_revision, undefined);
+
+      const savedNotes = await store.saveNotes(owner, c.id, "Pre-0013 notes", c.revision);
+      assert.equal(savedNotes.notes, "Pre-0013 notes");
+      assert.deepEqual(savedNotes.speaker_labels, { S1: "Lecturer" });
+    } finally {
+      sqlite.close();
+    }
+  }
+});
+

@@ -107,8 +107,12 @@ const SCHEMA_FALLBACKS: Record<SchemaFeature, SchemaFallbackEntry> = {
   speakers: {
     missing: new WeakSet<object>(),
     isMissingError(error) {
-      return /no such column:\s*(?:[a-z_]+\.)?(?:speaker_labels|speaker)\b/i.test(
-        errorMessage(error),
+      const msg = errorMessage(error);
+      return (
+        /no such column:\s*(?:[a-z_]+\.)?(?:speaker_labels|speaker)\b/i.test(
+          msg,
+        ) ||
+        /has no column named\s+(?:speaker_labels|speaker)\b/i.test(msg)
       );
     },
   },
@@ -501,7 +505,7 @@ export function buildContextSnippet(
 
 type PreparedStatement = ReturnType<ReturnType<typeof db>["prepare"]>;
 
-async function batchWithFtsFallback(
+async function batchWithFtsFallbackAndExtra(
   d1: ReturnType<typeof db>,
   canonicalStmts: PreparedStatement[],
   ftsStmts: {
@@ -514,7 +518,10 @@ async function batchWithFtsFallback(
   const after = ftsStmts.after ?? [];
   if (!before.length && !after.length) {
     const results = await d1.batch([...canonicalStmts, ...extraAfter]);
-    return results.slice(0, canonicalStmts.length);
+    return {
+      canonical: results.slice(0, canonicalStmts.length),
+      extraAfter: results.slice(canonicalStmts.length),
+    };
   }
   try {
     const results = await d1.batch([
@@ -523,14 +530,39 @@ async function batchWithFtsFallback(
       ...after,
       ...extraAfter,
     ]);
-    return results.slice(before.length, before.length + canonicalStmts.length);
+    return {
+      canonical: results.slice(
+        before.length,
+        before.length + canonicalStmts.length,
+      ),
+      extraAfter: results.slice(
+        before.length + canonicalStmts.length + after.length,
+      ),
+    };
   } catch (error) {
     if (isMissingFtsTableError(error)) {
       const results = await d1.batch([...canonicalStmts, ...extraAfter]);
-      return results.slice(0, canonicalStmts.length);
+      return {
+        canonical: results.slice(0, canonicalStmts.length),
+        extraAfter: results.slice(canonicalStmts.length),
+      };
     }
     throw error;
   }
+}
+
+async function batchWithFtsFallback(
+  d1: ReturnType<typeof db>,
+  canonicalStmts: PreparedStatement[],
+  ftsStmts: {
+    before?: PreparedStatement[];
+    after?: PreparedStatement[];
+  },
+  extraAfter: PreparedStatement[] = [],
+) {
+  return (
+    await batchWithFtsFallbackAndExtra(d1, canonicalStmts, ftsStmts, extraAfter)
+  ).canonical;
 }
 
 function buildCreateClassroomTagStmts(
@@ -2134,6 +2166,28 @@ export async function listClassrooms(owner: string) {
     }));
   });
 }
+function buildClassroomSelectStmt(
+  d1: ReturnType<typeof db>,
+  owner: string,
+  id: string,
+  {
+    withFolders,
+    withSpeakers,
+    withSpeakerLabelsRevision,
+  }: {
+    withFolders: boolean;
+    withSpeakers: boolean;
+    withSpeakerLabelsRevision: boolean;
+  },
+) {
+  return d1
+    .prepare(
+      withFolders
+        ? `SELECT ${classroomSelectColumns({ withSpeakers, withSpeakerLabelsRevision, withFolders: true, alias: "c" })} FROM classrooms AS c LEFT JOIN folders AS f ON f.id=c.folder_id AND f.owner=c.owner WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`
+        : `SELECT ${classroomSelectColumns({ withSpeakers, withSpeakerLabelsRevision, withFolders: false })} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
+    )
+    .bind(id, owner);
+}
 export async function classroom(owner: string, id: string) {
   const d1 = db();
   const row = await withSchemaFallbacks(
@@ -2144,14 +2198,11 @@ export async function classroom(owner: string, id: string) {
       speakers: withSpeakers,
       speakerLabelsRevision: withSpeakerLabelsRevision,
     }) =>
-      d1
-        .prepare(
-          withFolders
-            ? `SELECT ${classroomSelectColumns({ withSpeakers, withSpeakerLabelsRevision, withFolders: true, alias: "c" })} FROM classrooms AS c LEFT JOIN folders AS f ON f.id=c.folder_id AND f.owner=c.owner WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL`
-            : `SELECT ${classroomSelectColumns({ withSpeakers, withSpeakerLabelsRevision, withFolders: false })} FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL`,
-        )
-        .bind(id, owner)
-        .first<RawClassroom>(),
+      buildClassroomSelectStmt(d1, owner, id, {
+        withFolders,
+        withSpeakers,
+        withSpeakerLabelsRevision,
+      }).first<RawClassroom>(),
   );
   if (!row) throw new HttpError(404, "未找到课堂。");
   return parseClassroomRow(row);
@@ -2606,19 +2657,45 @@ export async function readClassroomPoll(
     },
   );
 }
+const ANALYSES_SELECT_SQL =
+  "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE classroom_id=? AND owner=? ORDER BY created_at DESC, rowid DESC LIMIT ?";
+
 export async function readAnalyses(owner: string, id: string) {
-  await classroom(owner, id);
-  return analysesFor(owner, id);
-}
-async function analysesFor(owner: string, id: string) {
-  return (
-    await db()
+  const d1 = db();
+  const [existsRes, analysesRes] = await d1.batch([
+    d1
       .prepare(
-        "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE classroom_id=? AND owner=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        "SELECT 1 FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
       )
-      .bind(id, owner, ANALYSES_LIMIT)
-      .all<Analysis>()
-  ).results;
+      .bind(id, owner),
+    d1.prepare(ANALYSES_SELECT_SQL).bind(id, owner, ANALYSES_LIMIT),
+  ]);
+  if (!existsRes.results.length) throw new HttpError(404, "未找到课堂。");
+  return analysesRes.results as Analysis[];
+}
+export async function readClassroomNotesWithAnalyses(
+  owner: string,
+  id: string,
+) {
+  const d1 = db();
+  const [classroomRes, analysesRes] = await d1.batch([
+    d1
+      .prepare(
+        "SELECT id,title,notes FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+      )
+      .bind(id, owner),
+    d1.prepare(ANALYSES_SELECT_SQL).bind(id, owner, ANALYSES_LIMIT),
+  ]);
+  const row = classroomRes.results[0] as
+    | { id: string; title: string; notes: string }
+    | undefined;
+  if (!row) throw new HttpError(404, "未找到课堂。");
+  return {
+    classroom_id: row.id,
+    title: row.title,
+    notes: row.notes,
+    analyses: analysesRes.results as Analysis[],
+  };
 }
 export async function saveNotes(
   owner: string,
@@ -2626,24 +2703,44 @@ export async function saveNotes(
   notes: string,
   revision: number,
 ) {
-  await classroom(owner, id);
   const d1 = db();
-  const updateStmt = d1
-    .prepare(
-      "UPDATE classrooms SET notes=?,revision=revision+1 WHERE id=? AND owner=? AND revision=? AND deleted_at IS NULL",
-    )
-    .bind(notes, id, owner, revision);
-  const [result] = await batchWithFtsFallback(
+  const { updateResult, postRow } = await withSchemaFallbacks(
     d1,
-    [updateStmt],
-    buildClassroomFieldFtsStmts(d1, owner, id, "notes", notes),
+    ["folders", "speakers", "speakerLabelsRevision"],
+    async ({
+      folders: withFolders,
+      speakers: withSpeakers,
+      speakerLabelsRevision: withSpeakerLabelsRevision,
+    }) => {
+      const updateStmt = d1
+        .prepare(
+          "UPDATE classrooms SET notes=?,revision=revision+1 WHERE id=? AND owner=? AND revision=? AND deleted_at IS NULL",
+        )
+        .bind(notes, id, owner, revision);
+      const selectStmt = buildClassroomSelectStmt(d1, owner, id, {
+        withFolders,
+        withSpeakers,
+        withSpeakerLabelsRevision,
+      });
+      const { canonical, extraAfter } = await batchWithFtsFallbackAndExtra(
+        d1,
+        [updateStmt],
+        buildClassroomFieldFtsStmts(d1, owner, id, "notes", notes),
+        [selectStmt],
+      );
+      return {
+        updateResult: canonical[0],
+        postRow: (extraAfter[0]?.results?.[0] as RawClassroom | undefined) ?? null,
+      };
+    },
   );
-  if (!result.meta.changes)
+  if (!postRow) throw new HttpError(404, "未找到课堂。");
+  if (!updateResult.meta.changes)
     throw new HttpError(
       409,
       "笔记已在其他窗口更新，请复制当前草稿后重新加载课堂。",
     );
-  return classroom(owner, id);
+  return parseClassroomRow(postRow);
 }
 export async function saveSpeakerLabels(
   owner: string,
@@ -2651,7 +2748,6 @@ export async function saveSpeakerLabels(
   speakerLabels: Record<string, string>,
   speakerLabelsRevision: number,
 ) {
-  await classroom(owner, id);
   const entries = Object.entries(speakerLabels);
   if (entries.length > MAX_SPEAKER_LABELS_COUNT) {
     throw new HttpError(400, "发言人标签数量超出上限。");
@@ -2667,37 +2763,57 @@ export async function saveSpeakerLabels(
   }
   const d1 = db();
   const serialized = JSON.stringify(sanitized);
-  const result = await withSchemaFallback(
+  const { updateResult, postRow } = await withSchemaFallbacks(
     d1,
-    "speakerLabelsRevision",
-    (withSpeakerLabelsRevision) =>
-      withSpeakerLabelsRevision
+    ["folders", "speakers", "speakerLabelsRevision"],
+    async ({
+      folders: withFolders,
+      speakers: withSpeakers,
+      speakerLabelsRevision: withSpeakerLabelsRevision,
+    }) => {
+      const updateStmt = withSpeakerLabelsRevision
         ? d1
             .prepare(
               "UPDATE classrooms SET speaker_labels=?,speaker_labels_revision=speaker_labels_revision+1 WHERE id=? AND owner=? AND speaker_labels_revision=? AND deleted_at IS NULL",
             )
             .bind(serialized, id, owner, speakerLabelsRevision)
-            .run()
         : d1
             .prepare(
               "UPDATE classrooms SET speaker_labels=? WHERE id=? AND owner=? AND deleted_at IS NULL",
             )
-            .bind(serialized, id, owner)
-            .run(),
+            .bind(serialized, id, owner);
+      const selectStmt = buildClassroomSelectStmt(d1, owner, id, {
+        withFolders,
+        withSpeakers,
+        withSpeakerLabelsRevision,
+      });
+      const [updateRes, selectRes] = await d1.batch([updateStmt, selectStmt]);
+      return {
+        updateResult: updateRes,
+        postRow: (selectRes.results[0] as RawClassroom | undefined) ?? null,
+      };
+    },
   );
-  if (!result.meta.changes) {
+  if (!postRow) throw new HttpError(404, "未找到课堂。");
+  if (!updateResult.meta.changes) {
     throw new HttpError(409, "课堂已在其他窗口更新，请刷新后重试。");
   }
-  return classroom(owner, id);
+  return parseClassroomRow(postRow);
 }
 export async function saveSegments(owner: string, id: string, rows: Segment[]) {
-  const existing = await classroom(owner, id);
+  const d1 = db();
   if (!rows.length) {
+    const existing = await d1
+      .prepare(
+        "SELECT segments_revision FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+      )
+      .bind(id, owner)
+      .first<{ segments_revision: number }>();
+    if (!existing) throw new HttpError(404, "未找到课堂。");
     return { saved: 0, segments_revision: existing.segments_revision ?? 0 };
   }
   if (new Set(rows.map((row) => row.id)).size !== rows.length)
     throw new HttpError(400, "重复的原文片段标识。");
-  const d1 = db();
   const incomingJson = JSON.stringify(
     rows.map((s) => ({
       id: s.id,
@@ -2929,7 +3045,11 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       if (includeRetiredSegments) {
         const combined = await d1
           .prepare(
-            `SELECT id,classroom_id,owner,seq,english,translation_group,translation_anchor_id${withSpeakers ? ",speaker" : ""}${includeManuallyEdited ? ",manually_edited" : ""},0 AS is_retired
+            `SELECT '' AS id,'' AS classroom_id,'' AS owner,-1 AS seq,'' AS english,'[]' AS translation_group,NULL AS translation_anchor_id${withSpeakers ? ",NULL AS speaker" : ""}${includeManuallyEdited ? ",0 AS manually_edited" : ""},-1 AS is_retired
+            FROM classrooms
+            WHERE id=? AND owner=? AND deleted_at IS NULL
+            UNION ALL
+            SELECT id,classroom_id,owner,seq,english,translation_group,translation_anchor_id${withSpeakers ? ",speaker" : ""}${includeManuallyEdited ? ",manually_edited" : ""},0 AS is_retired
             FROM segments
             WHERE id IN (SELECT value FROM json_each(?))
             UNION ALL
@@ -2938,7 +3058,7 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
             WHERE id IN (SELECT value FROM json_each(?))
             ORDER BY seq`,
           )
-          .bind(lookupIdsJson, lookupIdsJson)
+          .bind(id, owner, lookupIdsJson, lookupIdsJson)
           .all<{
             id: string;
             classroom_id: string;
@@ -2951,10 +3071,12 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
             manually_edited?: number | null;
             is_retired: number;
           }>();
+        if (!combined.results.some((r) => r.is_retired === -1))
+          throw new HttpError(404, "未找到课堂。");
         if (combined.results.some((r) => r.is_retired === 1)) {
           throw new HttpError(409, "原文片段已合并并解散，请重新加载课堂。");
         }
-        return combined.results;
+        return combined.results.filter((r) => r.is_retired === 0);
       }
       const cols = [
         "id",
@@ -2969,9 +3091,16 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
       if (includeManuallyEdited) cols.push("manually_edited");
       const legacyRows = await d1
         .prepare(
-          `SELECT ${cols.join(",")} FROM segments WHERE id IN (SELECT value FROM json_each(?)) ORDER BY seq`,
+          `SELECT '' AS id,'' AS classroom_id,'' AS owner,-1 AS seq,'' AS english,'[]' AS translation_group,NULL AS translation_anchor_id${withSpeakers ? ",NULL AS speaker" : ""}${includeManuallyEdited ? ",0 AS manually_edited" : ""},1 AS is_classroom
+          FROM classrooms
+          WHERE id=? AND owner=? AND deleted_at IS NULL
+          UNION ALL
+          SELECT ${cols.join(",")},0 AS is_classroom
+          FROM segments
+          WHERE id IN (SELECT value FROM json_each(?))
+          ORDER BY seq`,
         )
-        .bind(lookupIdsJson)
+        .bind(id, owner, lookupIdsJson)
         .all<{
           id: string;
           classroom_id: string;
@@ -2982,8 +3111,11 @@ export async function saveSegments(owner: string, id: string, rows: Segment[]) {
           translation_anchor_id: string | null;
           speaker?: string | null;
           manually_edited?: number | null;
+          is_classroom: number;
         }>();
-      return legacyRows.results;
+      if (!legacyRows.results.some((r) => r.is_classroom === 1))
+        throw new HttpError(404, "未找到课堂。");
+      return legacyRows.results.filter((r) => r.is_classroom === 0);
     },
   );
   const allExistingIds = new Set(existingResults.map((r) => r.id));
@@ -3437,24 +3569,45 @@ export async function refineTranslations(
   return withSchemaFallback(d1, "speakers", async (withSpeakers) => {
   const joined = await d1
     .prepare(
-      `SELECT
-        c.id AS classroom_id,
-        c.segments_revision AS segments_revision,
-        s.id,
-        s.seq,
-        s.english,
-        s.chinese,
-        s.translation_group,
-        s.translation_anchor_id${withSpeakers ? ",\n        s.speaker" : ""}
-      FROM classrooms AS c
-      LEFT JOIN segments AS s
-        ON +s.classroom_id=c.id
-        AND s.owner=c.owner
-        AND s.id IN (${placeholders})
-      WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL
-      ORDER BY s.seq`,
+      `WITH matched AS (
+        SELECT
+          c.id AS classroom_id,
+          c.segments_revision AS segments_revision,
+          s.id,
+          s.seq,
+          s.english,
+          s.chinese,
+          s.translation_group,
+          s.translation_anchor_id${withSpeakers ? ",\n          s.speaker" : ""}
+        FROM classrooms AS c
+        LEFT JOIN segments AS s
+          ON +s.classroom_id=c.id
+          AND s.owner=c.owner
+          AND s.id IN (${placeholders})
+        WHERE c.id=? AND c.owner=? AND c.deleted_at IS NULL
+      ),
+      bounds AS (
+        SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq
+        FROM matched
+        WHERE seq IS NOT NULL
+      ),
+      adjacency AS (
+        SELECT
+          CASE
+            WHEN bounds.min_seq IS NULL THEN 0
+            ELSE (
+              SELECT COUNT(*) FROM segments
+              WHERE classroom_id=? AND owner=? AND seq BETWEEN bounds.min_seq AND bounds.max_seq
+            )
+          END AS between_count
+        FROM bounds
+      )
+      SELECT m.*, a.between_count
+      FROM matched AS m
+      CROSS JOIN adjacency AS a
+      ORDER BY m.seq`,
     )
-    .bind(...ids, id, owner)
+    .bind(...ids, id, owner, id, owner)
     .all<{
       classroom_id: string;
       segments_revision: number;
@@ -3465,6 +3618,7 @@ export async function refineTranslations(
       translation_group: string | null;
       translation_anchor_id: string | null;
       speaker?: string | null;
+      between_count: number;
     }>();
   if (!joined.results.length) throw new HttpError(404, "未找到课堂。");
   const sources = joined.results.filter(
@@ -3480,6 +3634,7 @@ export async function refineTranslations(
       translation_group: string;
       translation_anchor_id: string | null;
       speaker: string | null;
+      between_count: number;
     } => r.id !== null && r.seq !== null,
   );
   if (
@@ -3505,13 +3660,7 @@ export async function refineTranslations(
       }
     }
   }
-  const between = await d1
-    .prepare(
-      "SELECT COUNT(*) AS n FROM segments WHERE classroom_id=? AND owner=? AND seq BETWEEN ? AND ?",
-    )
-    .bind(id, owner, sources[0].seq, sources.at(-1)!.seq)
-    .first<{ n: number }>();
-  if (between?.n !== ids.length)
+  if (sources[0].between_count !== ids.length)
     throw new HttpError(400, "只能整理相邻原文片段。");
   const anchors = new Map(groups.map((g) => [g.ids[0], g]));
   const anchorOf = new Map<string, string>();
@@ -4488,24 +4637,43 @@ export async function saveAnalysis(
   title: string,
   content: string,
 ) {
-  await classroom(owner, id);
   const d1 = db();
   const insertStmt = d1
     .prepare(
-      "INSERT INTO analyses(id,classroom_id,owner,title,content,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+      `INSERT INTO analyses(id,classroom_id,owner,title,content,created_at)
+      SELECT ?,?,?,?,?,?
+      WHERE EXISTS (SELECT 1 FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL)
+      ON CONFLICT(id) DO NOTHING`,
     )
-    .bind(requestId, id, owner, title, content, new Date().toISOString());
-  await batchWithFtsFallback(
-    d1,
-    [insertStmt],
-    buildSaveAnalysisFtsStmts(d1, owner, id, requestId, title, content),
-  );
-  const result = await d1
+    .bind(
+      requestId,
+      id,
+      owner,
+      title,
+      content,
+      new Date().toISOString(),
+      id,
+      owner,
+    );
+  const classroomExistsStmt = d1
+    .prepare(
+      "SELECT 1 FROM classrooms WHERE id=? AND owner=? AND deleted_at IS NULL",
+    )
+    .bind(id, owner);
+  const selectAnalysisStmt = d1
     .prepare(
       "SELECT id,classroom_id,title,content,created_at FROM analyses WHERE id=? AND owner=? AND classroom_id=?",
     )
-    .bind(requestId, owner, id)
-    .first<Analysis>();
+    .bind(requestId, owner, id);
+  const { extraAfter } = await batchWithFtsFallbackAndExtra(
+    d1,
+    [insertStmt],
+    buildSaveAnalysisFtsStmts(d1, owner, id, requestId, title, content),
+    [classroomExistsStmt, selectAnalysisStmt],
+  );
+  if (!extraAfter[0]?.results?.length)
+    throw new HttpError(404, "未找到课堂。");
+  const result = (extraAfter[1]?.results?.[0] as Analysis | undefined) ?? null;
   if (!result)
     throw new HttpError(409, "操作标识冲突，请使用新的 request_id。");
   if (result.content !== content || result.title !== title)

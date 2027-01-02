@@ -10,8 +10,7 @@ import {
 import {
   listClassrooms,
   readClassroom,
-  classroom,
-  readAnalyses,
+  readClassroomNotesWithAnalyses,
   saveAnalysis,
 } from "@/lib/classroom-store";
 import { MCP_VERSION, MCP_PROTOCOLS, MCP_BODY_LIMIT, outputSchemas, supportsStructuredOutput, toolResult, summaryTemplate, summaryMessages } from "@/lib/mcp-protocol";
@@ -182,13 +181,7 @@ export async function POST(req: Request) {
           .object({ classroom_id: identifier })
           .strict()
           .parse(call.arguments);
-        const c = await classroom(owner, a.classroom_id);
-        result = {
-          classroom_id: c.id,
-          title: c.title,
-          notes: c.notes,
-          analyses: await readAnalyses(owner, c.id),
-        };
+        result = await readClassroomNotesWithAnalyses(owner, a.classroom_id);
       } else if (call.name === "save_classroom_analysis") {
         const a = z
           .object({
