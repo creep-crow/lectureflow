@@ -19,7 +19,7 @@ import type { SegmentEditorController } from "@/hooks/use-segment-editor";
 import {
   DEFAULT_FALLBACK_COUNT,
   DEFAULT_OVERSCAN,
-  buildHeightOffsets,
+  HeightFenwickTree,
   computeVirtualRange,
   estimateSegmentHeight,
 } from "@/lib/virtual-list";
@@ -306,9 +306,22 @@ export const TranscriptList = memo(function TranscriptList({
   ) => void | Promise<void>;
 }) {
   const [viewport, setViewport] = useState({ scrollTop: 0, height: 0 });
-  const [measuredHeights, setMeasuredHeights] = useState<
-    ReadonlyMap<string, number>
-  >(() => new Map());
+  const [layoutVersion, setLayoutVersion] = useState(0);
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map());
+  const heightIndexRef = useRef<HeightFenwickTree>(new HeightFenwickTree());
+  const idToIndexRef = useRef<Map<string, number>>(new Map());
+  const prevReconcileRef = useRef<{
+    segments: Segment[];
+    showTranslation: boolean;
+    variant: "live" | "archive";
+  } | null>(null);
+  const modePrefix = showTranslation ? "b:" : "e:";
+  const latestConfigRef = useRef<{
+    segments: Segment[];
+    showTranslation: boolean;
+    variant: "live" | "archive";
+    modePrefix: string;
+  }>({ segments, showTranslation, variant, modePrefix });
   const containerWidthRef = useRef(0);
   const rowObserverRef = useRef<ResizeObserver | null>(null);
   const observedNodesRef = useRef<Map<HTMLElement, string>>(new Map());
@@ -353,7 +366,22 @@ export const TranscriptList = memo(function TranscriptList({
           Math.abs(nextWidth - containerWidthRef.current) > 4
         ) {
           containerWidthRef.current = nextWidth;
-          setMeasuredHeights((prev) => (prev.size ? new Map() : prev));
+          if (measuredHeightsRef.current.size > 0) {
+            measuredHeightsRef.current.clear();
+            const {
+              segments: currentSegments,
+              showTranslation: currentShowTranslation,
+              variant: currentVariant,
+            } = latestConfigRef.current;
+            heightIndexRef.current.reset(currentSegments.length, (i) =>
+              estimateSegmentHeight(
+                currentSegments[i],
+                currentShowTranslation,
+                currentVariant,
+              ),
+            );
+            setLayoutVersion((v) => v + 1);
+          }
         } else if (nextWidth > 0) {
           containerWidthRef.current = nextWidth;
         }
@@ -386,18 +414,29 @@ export const TranscriptList = memo(function TranscriptList({
       }
       if (!updates.length) return;
       let changed = false;
-      setMeasuredHeights((prev) => {
-        let next: Map<string, number> | null = null;
-        for (const [key, height] of updates) {
-          const prior = prev.get(key);
-          if (prior === undefined || Math.abs(prior - height) > 1) {
-            if (!next) next = new Map(prev);
-            next.set(key, height);
-            changed = true;
+      let activeLayoutChanged = false;
+      const measuredMap = measuredHeightsRef.current;
+      const heightIndex = heightIndexRef.current;
+      const idToIndex = idToIndexRef.current;
+      const activePrefix = latestConfigRef.current.modePrefix;
+
+      for (const [key, height] of updates) {
+        const prior = measuredMap.get(key);
+        if (prior === undefined || Math.abs(prior - height) > 1) {
+          measuredMap.set(key, height);
+          changed = true;
+          if (key.startsWith(activePrefix)) {
+            const segId = key.slice(activePrefix.length);
+            const index = idToIndex.get(segId);
+            if (index !== undefined && heightIndex.update(index, height)) {
+              activeLayoutChanged = true;
+            }
           }
         }
-        return next ?? prev;
-      });
+      }
+      if (activeLayoutChanged) {
+        setLayoutVersion((v) => v + 1);
+      }
       if (changed) {
         onContentResizeRef.current?.();
       }
@@ -430,20 +469,72 @@ export const TranscriptList = memo(function TranscriptList({
     [],
   );
 
-  const modePrefix = showTranslation ? "b:" : "e:";
-  const offsets = useMemo(
-    () =>
-      buildHeightOffsets(segments.length, (i) => {
+  const layoutSnapshot = useMemo(() => {
+    const index = heightIndexRef.current;
+    const measuredMap = measuredHeightsRef.current;
+    const idToIndex = idToIndexRef.current;
+    const prev = prevReconcileRef.current;
+    latestConfigRef.current = { segments, showTranslation, variant, modePrefix };
+
+    if (
+      prev !== null &&
+      prev.segments === segments &&
+      prev.showTranslation === showTranslation &&
+      prev.variant === variant
+    ) {
+      return { index, totalHeight: index.totalHeight(), version: layoutVersion };
+    }
+
+    let needsFullReset =
+      prev === null ||
+      prev.showTranslation !== showTranslation ||
+      prev.variant !== variant ||
+      segments.length < prev.segments.length;
+
+    if (!needsFullReset && prev !== null) {
+      const prevSegments = prev.segments;
+      const prevLen = prevSegments.length;
+      for (let i = 0; i < prevLen; i++) {
+        const nextSeg = segments[i];
+        const prevSeg = prevSegments[i];
+        if (nextSeg === prevSeg) continue;
+        if (nextSeg.id !== prevSeg.id) {
+          needsFullReset = true;
+          break;
+        }
+        if (!measuredMap.has(modePrefix + nextSeg.id)) {
+          index.update(
+            i,
+            estimateSegmentHeight(nextSeg, showTranslation, variant),
+          );
+        }
+      }
+      if (!needsFullReset) {
+        for (let i = prevLen; i < segments.length; i++) {
+          const seg = segments[i];
+          const measured = measuredMap.get(modePrefix + seg.id);
+          index.append(
+            measured ?? estimateSegmentHeight(seg, showTranslation, variant),
+          );
+          idToIndex.set(seg.id, i);
+        }
+      }
+    }
+
+    if (needsFullReset) {
+      idToIndex.clear();
+      index.reset(segments.length, (i) => {
         const seg = segments[i];
-        const measured = measuredHeights.get(modePrefix + seg.id);
+        idToIndex.set(seg.id, i);
+        const measured = measuredMap.get(modePrefix + seg.id);
         return measured ?? estimateSegmentHeight(seg, showTranslation, variant);
-      }),
-    [segments, measuredHeights, modePrefix, showTranslation, variant],
-  );
-  const offsetsRef = useRef(offsets);
-  useEffect(() => {
-    offsetsRef.current = offsets;
-  }, [offsets]);
+      });
+    }
+
+    prevReconcileRef.current = { segments, showTranslation, variant };
+    return { index, totalHeight: index.totalHeight(), version: layoutVersion };
+  }, [segments, showTranslation, variant, modePrefix, layoutVersion]);
+
   const consumedScrollSeqRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -454,9 +545,7 @@ export const TranscriptList = memo(function TranscriptList({
     if (consumedScrollSeqRef.current === scrollTarget.seq) return;
     const el = scrollContainerRef?.current;
     if (!el) return;
-    const targetIndex = segments.findIndex(
-      (seg) => seg.id === scrollTarget.segmentId,
-    );
+    const targetIndex = idToIndexRef.current.get(scrollTarget.segmentId) ?? -1;
     if (targetIndex < 0) return;
 
     const prefersReducedMotion =
@@ -483,9 +572,9 @@ export const TranscriptList = memo(function TranscriptList({
         relativeTop - Math.max(0, (el.clientHeight - rowRect.height) / 2),
       );
     } else {
-      const currentOffsets = offsetsRef.current;
-      const top = currentOffsets[targetIndex] ?? 0;
-      const rowHeight = (currentOffsets[targetIndex + 1] ?? top + 80) - top;
+      const currentIndex = heightIndexRef.current;
+      const top = currentIndex.getOffset(targetIndex);
+      const rowHeight = currentIndex.getHeight(targetIndex) || 80;
       desiredTop = Math.max(
         0,
         top - Math.max(0, (el.clientHeight - rowHeight) / 2),
@@ -499,7 +588,7 @@ export const TranscriptList = memo(function TranscriptList({
     consumedScrollSeqRef.current = scrollTarget.seq;
   }, [scrollTarget, segments, scrollContainerRef]);
 
-  const totalHeight = offsets[offsets.length - 1] ?? 0;
+  const totalHeight = layoutSnapshot.totalHeight;
   useEffect(() => {
     const el = scrollContainerRef?.current;
     if (!el) return;
@@ -522,7 +611,7 @@ export const TranscriptList = memo(function TranscriptList({
     () =>
       computeVirtualRange({
         count: segments.length,
-        offsets,
+        offsets: layoutSnapshot.index,
         scrollTop: effectiveScrollTop,
         viewportHeight: viewport.height,
         overscan,
@@ -530,7 +619,7 @@ export const TranscriptList = memo(function TranscriptList({
       }),
     [
       segments.length,
-      offsets,
+      layoutSnapshot,
       effectiveScrollTop,
       viewport.height,
       overscan,
